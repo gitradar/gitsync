@@ -1,0 +1,274 @@
+---
+# Sub-task file for comparing a single file
+- name: Check if source file exists
+  stat:
+    path: "{{ playbook_dir }}/{{ item.source_template }}"
+  delegate_to: localhost
+  run_once: true
+  register: source_file_stat
+  failed_when: false
+  ignore_errors: yes
+
+- name: Render template from config-repo using template lookup
+  set_fact:
+    expected_content: "{{ lookup('template', playbook_dir + '/' + item.source_template) }}"
+  when:
+    - item.source_template | regex_search('\\.j2$')
+    - source_file_stat.stat.exists | default(false)
+  delegate_to: localhost
+  run_once: true
+  register: template_lookup_result
+  changed_when: false
+  failed_when: false
+  ignore_errors: yes
+
+- name: Read regular file from config-repo
+  slurp:
+    src: "{{ playbook_dir }}/{{ item.source_template }}"
+  register: source_file_slurp
+  when:
+    - not (item.source_template | regex_search('\\.j2$'))
+    - source_file_stat.stat.exists | default(false)
+  delegate_to: localhost
+  run_once: true
+  failed_when: false
+  ignore_errors: yes
+
+- name: Set expected content from regular file
+  set_fact:
+    expected_content: "{{ source_file_slurp.content | b64decode }}"
+  when:
+    - not (item.source_template | regex_search('\\.j2$'))
+    - source_file_slurp is defined
+    - source_file_slurp.content is defined
+
+- name: Set empty expected content when source file is missing
+  set_fact:
+    expected_content: ""
+  when:
+    - not (source_file_stat.stat.exists | default(false))
+    - expected_content is not defined or expected_content == ""
+
+- name: Check if destination file exists
+  stat:
+    path: "{{ item.destination }}"
+  register: dest_file_stat
+
+- name: Read destination file content if it exists
+  slurp:
+    src: "{{ item.destination }}"
+  register: dest_file_content
+  when: dest_file_stat.stat.exists
+  failed_when: false
+  ignore_errors: yes
+
+- name: Set default destination content
+  set_fact:
+    dest_content_raw: ""
+
+- name: Extract destination content when file exists
+  set_fact:
+    dest_content_raw: "{{ dest_file_content.content | b64decode }}"
+  when:
+    - dest_file_stat.stat.exists | default(false)
+    - dest_file_content is defined
+    - dest_file_content.content is defined
+
+- name: Write content to temp files safely
+  copy:
+    content: "{{ expected_content | default('') }}"
+    dest: "/tmp/gitsync_expected_{{ item.destination | basename | replace('.', '_') }}.txt"
+  delegate_to: localhost
+  run_once: true
+  when: gitsync_normalize_line_endings | default(true)
+
+- name: Write destination content to temp file safely
+  copy:
+    content: "{{ dest_content_raw | default('') }}"
+    dest: "/tmp/gitsync_dest_{{ item.destination | basename | replace('.', '_') }}.txt"
+  delegate_to: localhost
+  run_once: true
+  when: gitsync_normalize_line_endings | default(true)
+
+- name: Normalize content using Python
+  shell: |
+    python3 << 'PYTHON_EOF'
+    import sys, base64
+    filename = '{{ item.destination | basename | replace(".", "_") }}'
+    with open(f'/tmp/gitsync_expected_{filename}.txt', 'r', encoding='utf-8') as f:
+        expected = f.read()
+    with open(f'/tmp/gitsync_dest_{filename}.txt', 'r', encoding='utf-8') as f:
+        dest = f.read()
+    expected = expected.replace('\r\n', '\n').replace('\r', '\n').rstrip('\n')
+    dest = dest.replace('\r\n', '\n').replace('\r', '\n').rstrip('\n')
+    with open(f'/tmp/gitsync_expected_norm_{filename}.txt', 'wb') as f:
+        f.write(expected.encode('utf-8'))
+    with open(f'/tmp/gitsync_dest_norm_{filename}.txt', 'wb') as f:
+        f.write(dest.encode('utf-8'))
+    PYTHON_EOF
+  delegate_to: localhost
+  run_once: true
+  when: gitsync_normalize_line_endings | default(true)
+  failed_when: false
+  ignore_errors: yes
+
+- name: Read normalized files
+  slurp:
+    src: "/tmp/gitsync_{{ file_item }}"
+  register: normalized_files
+  delegate_to: localhost
+  run_once: true
+  loop:
+    - "expected_norm_{{ item.destination | basename | replace('.', '_') }}.txt"
+    - "dest_norm_{{ item.destination | basename | replace('.', '_') }}.txt"
+  loop_control:
+    loop_var: file_item
+  when: gitsync_normalize_line_endings | default(true)
+
+- name: Set normalized variables from files
+  set_fact:
+    expected_normalized: "{{ (normalized_files.results[0].content | b64decode | regex_replace('\n+$', '')) if (normalized_files.results | length > 0 and normalized_files.results[0].content is defined) else (expected_content | replace('\r\n', '\n') | replace('\r', '\n') | regex_replace('\n+$', '')) }}"
+    dest_normalized: "{{ (normalized_files.results[1].content | b64decode | regex_replace('\n+$', '')) if (normalized_files.results | length > 1 and normalized_files.results[1].content is defined) else (dest_content_raw | replace('\r\n', '\n') | replace('\r', '\n') | regex_replace('\n+$', '')) }}"
+  when:
+    - gitsync_normalize_line_endings | default(true)
+    - normalized_files is defined
+
+- name: Cleanup temp files immediately
+  file:
+    path: "{{ cleanup_item }}"
+    state: absent
+  delegate_to: localhost
+  run_once: true
+  loop:
+    - "/tmp/gitsync_expected_{{ item.destination | basename | replace('.', '_') }}.txt"
+    - "/tmp/gitsync_dest_{{ item.destination | basename | replace('.', '_') }}.txt"
+    - "/tmp/gitsync_expected_norm_{{ item.destination | basename | replace('.', '_') }}.txt"
+    - "/tmp/gitsync_dest_norm_{{ item.destination | basename | replace('.', '_') }}.txt"
+  loop_control:
+    loop_var: cleanup_item
+  when: gitsync_normalize_line_endings | default(true)
+  ignore_errors: yes
+  failed_when: false
+
+- name: Ensure normalized variables are always set (with trailing newline stripping)
+  set_fact:
+    expected_normalized: "{{ expected_normalized | default(expected_content | default('') | replace('\r\n', '\n') | replace('\r', '\n') | regex_replace('\n+$', '')) }}"
+    dest_normalized: "{{ dest_normalized | default(dest_content_raw | default('') | replace('\r\n', '\n') | replace('\r', '\n') | regex_replace('\n+$', '')) }}"
+
+- name: Strip whitespace for comparison (if enabled)
+  set_fact:
+    expected_normalized: "{{ expected_normalized | regex_replace('\\s+$', '', multiline=True) | regex_replace('^\\s+', '', multiline=True) }}"
+    dest_normalized: "{{ dest_normalized | regex_replace('\\s+$', '', multiline=True) | regex_replace('^\\s+', '', multiline=True) }}"
+  when: gitsync_ignore_whitespace | default(false)
+
+- name: Check if content matches (for debug condition)
+  set_fact:
+    content_matches: "{{ expected_normalized == dest_normalized }}"
+
+- name: Write debug files for comparison when mismatch detected
+  copy:
+    content: "{{ expected_normalized | default('') }}"
+    dest: "/tmp/gitsync_debug_expected_{{ item.destination | basename | replace('.', '_') }}.txt"
+  delegate_to: localhost
+  run_once: true
+  when:
+    - dest_file_stat.stat.exists | default(false)
+    - not content_matches | default(false)
+  changed_when: false
+
+- name: Write dest debug file for comparison
+  copy:
+    content: "{{ dest_normalized | default('') }}"
+    dest: "/tmp/gitsync_debug_dest_{{ item.destination | basename | replace('.', '_') }}.txt"
+  delegate_to: localhost
+  run_once: true
+  when:
+    - dest_file_stat.stat.exists | default(false)
+    - not content_matches | default(false)
+  changed_when: false
+
+- name: Show exact difference using Python
+  shell: |
+    python3 << 'PYTHON_EOF'
+    import sys
+    filename = '{{ item.destination | basename | replace(".", "_") }}'
+    try:
+        with open(f'/tmp/gitsync_debug_expected_{filename}.txt', 'rb') as f:
+            expected = f.read()
+        with open(f'/tmp/gitsync_debug_dest_{filename}.txt', 'rb') as f:
+            dest = f.read()
+    except FileNotFoundError as e:
+        print(f"ERROR: Could not find debug files: {e}")
+        sys.exit(1)
+    
+    print(f"=== Exact Difference for {{ item.destination }} ===")
+    print(f"Expected length: {len(expected)} bytes")
+    print(f"Dest length: {len(dest)} bytes")
+    print(f"\nExpected (repr): {repr(expected)}")
+    print(f"Dest (repr): {repr(dest)}")
+    print(f"\nExpected (hex): {' '.join(f'{b:02x}' for b in expected)}")
+    print(f"Dest (hex): {' '.join(f'{b:02x}' for b in dest)}")
+    
+    # Character-by-character comparison
+    if len(expected) != len(dest):
+        print(f"\nLength mismatch: expected {len(expected)} bytes, got {len(dest)} bytes")
+        min_len = min(len(expected), len(dest))
+        print(f"Comparing first {min_len} bytes...")
+        if expected[:min_len] != dest[:min_len]:
+            for i in range(min_len):
+                if expected[i] != dest[i]:
+                    print(f"First difference at position {i}: expected 0x{expected[i]:02x} ('{chr(expected[i]) if expected[i] < 128 else '?'}'), got 0x{dest[i]:02x} ('{chr(dest[i]) if dest[i] < 128 else '?'}')")
+                    break
+    else:
+        for i in range(len(expected)):
+            if expected[i] != dest[i]:
+                print(f"\nFirst difference at position {i}:")
+                print(f"  Expected: 0x{expected[i]:02x} ({repr(chr(expected[i])) if expected[i] < 128 else 'non-ASCII'})")
+                print(f"  Got:      0x{dest[i]:02x} ({repr(chr(dest[i])) if dest[i] < 128 else 'non-ASCII'})")
+                # Show context
+                start = max(0, i-10)
+                end = min(len(expected), i+11)
+                exp_context = expected[start:end]
+                dest_context = dest[start:end]
+                print(f"  Context (expected): {exp_context[:i-start]}>>>{chr(expected[i]) if expected[i] < 128 else '?'}<<<{exp_context[i-start+1:]}")
+                print(f"  Context (dest):     {dest_context[:i-start]}>>>{chr(dest[i]) if dest[i] < 128 else '?'}<<<{dest_context[i-start+1:]}")
+                break
+        else:
+            print("\nFiles are identical but comparison failed - this is unexpected!")
+    PYTHON_EOF
+  delegate_to: localhost
+  run_once: true
+  when:
+    - dest_file_stat.stat.exists | default(false)
+    - not content_matches | default(false)
+  register: diff_debug
+  changed_when: false
+  failed_when: false
+
+- name: Display exact difference
+  debug:
+    msg: "{{ diff_debug.stdout_lines | default([]) }}"
+  when:
+    - dest_file_stat.stat.exists | default(false)
+    - not content_matches | default(false)
+    - diff_debug is defined
+    - diff_debug.stdout_lines is defined
+
+- name: Compare file content and record result
+  set_fact:
+    file_match_result:
+      source: "{{ item.source_template }}"
+      destination: "{{ item.destination }}"
+      source_exists: "{{ source_file_stat.stat.exists | default(false) }}"
+      exists: "{{ dest_file_stat.stat.exists | default(false) }}"
+      matches: "{{ expected_normalized == dest_normalized }}"
+      compliant: "{{ (source_file_stat.stat.exists | default(false)) and (dest_file_stat.stat.exists | default(false)) and (expected_normalized == dest_normalized) }}"
+
+- name: Record comparison result
+  set_fact:
+    gitsync_compliance_results: "{{ gitsync_compliance_results + [file_match_result] }}"
+
+- name: Track non-compliant files
+  set_fact:
+    gitsync_non_compliant_files: "{{ gitsync_non_compliant_files + [file_match_result] }}"
+  when: not file_match_result.compliant

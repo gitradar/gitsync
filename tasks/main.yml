@@ -1,0 +1,64 @@
+---
+# Gitsync role: Compare files/templates from config-repo with destination hosts
+# Reports errors and lists non-compliant files
+
+- name: Initialize compliance tracking
+  set_fact:
+    gitsync_compliance_results: []
+    gitsync_non_compliant_files: []
+
+- name: Compare each file from config-repo with destination
+  include_tasks: compare_file.yml
+  loop: "{{ gitsync_path_mappings | default([]) }}"
+  loop_control:
+    label: "{{ item.destination }}"
+  when: gitsync_path_mappings is defined
+
+- name: Compare each directory from config-repo with destination
+  include_tasks: compare_directory.yml
+  loop: "{{ gitsync_directory_mappings | default([]) }}"
+  loop_control:
+    label: "{{ item.destination_dir }}"
+  when: gitsync_directory_mappings is defined
+
+- name: Display compliance summary
+  debug:
+    msg:
+      - "=== File Compliance Summary ==="
+      - "Total files checked: {{ gitsync_compliance_results | length }}"
+      - "Compliant files: {{ gitsync_compliance_results | selectattr('compliant', 'equalto', true) | list | length }}"
+      - "Non-compliant files: {{ gitsync_non_compliant_files | length }}"
+
+- name: Display non-compliant files details
+  debug:
+    msg:
+      - "Non-compliant file: {{ item.destination }}"
+      - "  Source template: {{ item.source }}"
+      - "  Source exists: {{ item.source_exists | default(false) }}"
+      - "  Destination exists: {{ item.exists }}"
+      - "  Content matches: {{ item.matches }}"
+      - "  Status: {% if not item.source_exists | default(false) %}SOURCE_MISSING{% elif not item.exists %}DESTINATION_MISSING{% elif not item.matches %}CONTENT_MISMATCH{% else %}UNKNOWN{% endif %}"
+  loop: "{{ gitsync_non_compliant_files }}"
+  when: gitsync_non_compliant_files | length > 0
+
+- name: Fail if non-compliant files found
+  fail:
+    msg: |
+      Found {{ gitsync_non_compliant_files | length }} non-compliant file(s):
+      {% for item in gitsync_non_compliant_files %}
+      - {{ item.destination }} ({% if not item.source_exists | default(false) %}SOURCE_MISSING{% elif not item.exists %}DESTINATION_MISSING{% elif not item.matches %}CONTENT_MISMATCH{% else %}UNKNOWN{% endif %})
+      {% endfor %}
+  when:
+    - gitsync_fail_on_mismatch | default(true)
+    - gitsync_non_compliant_files | length > 0
+
+- name: Cleanup all gitsync temp files
+  file:
+    path: "{{ item }}"
+    state: absent
+  delegate_to: localhost
+  run_once: true
+  loop: "{{ lookup('fileglob', '/tmp/gitsync_*', wantlist=True) }}"
+  ignore_errors: yes
+  failed_when: false
+

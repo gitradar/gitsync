@@ -1,0 +1,91 @@
+---
+# Sub-task file for comparing a directory (non-recursive)
+# Compares all files in source_dir with corresponding files in destination_dir
+# Uses the same comparison logic as compare_file.yml
+
+- name: Find all files in source directory
+  find:
+    paths: "{{ playbook_dir }}/{{ item.source_dir }}"
+    file_type: file
+    recurse: no
+  delegate_to: localhost
+  run_once: true
+  register: source_files_find
+
+- name: Build file mappings from source directory
+  set_fact:
+    dir_file_mappings: "{{ dir_file_mappings | default([]) + [{'source_template': source_file.path | regex_replace('^' + playbook_dir + '/', ''), 'destination': item.destination_dir + '/' + (source_file.path | basename | regex_replace('\\.j2$', ''))}] }}"
+  delegate_to: localhost
+  run_once: true
+  loop: "{{ source_files_find.files | default([]) }}"
+  loop_control:
+    loop_var: source_file
+
+- name: Check if destination directory exists
+  stat:
+    path: "{{ item.destination_dir }}"
+  register: dest_dir_stat
+
+- name: Find all files in destination directory (if it exists)
+  find:
+    paths: "{{ item.destination_dir }}"
+    file_type: file
+    recurse: no
+  register: dest_dir_files_result
+  when: dest_dir_stat.stat.exists | default(false)
+
+- name: Build destination file basenames list
+  set_fact:
+    dest_file_basenames: "{{ dest_dir_files_result.files | default([]) | map(attribute='path') | map('basename') | list }}"
+  when: dest_dir_stat.stat.exists | default(false) and dest_dir_files_result is defined
+
+- name: Set empty destination file list if directory doesn't exist
+  set_fact:
+    dest_file_basenames: []
+  when: not (dest_dir_stat.stat.exists | default(false))
+
+- name: Compare each file in the directory
+  include_tasks: compare_file.yml
+  loop: "{{ dir_file_mappings | default([]) }}"
+  loop_control:
+    label: "{{ dir_item.destination }}"
+    loop_var: dir_item
+  vars:
+    item: "{{ dir_item }}"
+
+- name: Build source file destination basenames list (for comparison with dest files)
+  set_fact:
+    source_file_basenames: "{{ dir_file_mappings | default([]) | map(attribute='destination') | map('basename') | list }}"
+  when: dir_file_mappings is defined and dir_file_mappings | length > 0
+  delegate_to: localhost
+  run_once: true
+
+- name: Find extra files in destination (files not in source)
+  set_fact:
+    extra_dest_files: "{{ extra_dest_files | default([]) + [{'path': dest_file, 'basename': dest_file | basename}] }}"
+  loop: "{{ dest_dir_files_result.files | default([]) | map(attribute='path') | list }}"
+  loop_control:
+    loop_var: dest_file
+  when:
+    - dest_dir_stat.stat.exists | default(false)
+    - dest_dir_files_result is defined
+    - (dest_file | basename) not in (source_file_basenames | default([]))
+
+- name: Record extra files as non-compliant
+  set_fact:
+    gitsync_non_compliant_files: "{{ gitsync_non_compliant_files + [{'source': 'EXTRA_FILE', 'destination': extra_file.path, 'source_exists': false, 'exists': true, 'matches': false, 'compliant': false}] }}"
+  loop: "{{ extra_dest_files | default([]) }}"
+  loop_control:
+    loop_var: extra_file
+  when: extra_dest_files is defined and extra_dest_files | length > 0
+
+- name: Report extra files in destination directory
+  debug:
+    msg:
+      - "Extra file found in destination (not in source): {{ extra_file.path }}"
+      - "  Source directory: {{ item.source_dir }}"
+      - "  This file exists in destination but not in source directory"
+  loop: "{{ extra_dest_files | default([]) }}"
+  loop_control:
+    loop_var: extra_file
+  when: extra_dest_files is defined and extra_dest_files | length > 0

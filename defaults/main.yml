@@ -1,0 +1,9 @@
+---
+# Default variables for gitsync role
+# These are minimal defaults - override in playbook vars or group_vars
+gitsync_path_mappings: []
+gitsync_directory_mappings: []
+gitsync_fail_on_mismatch: true
+gitsync_ignore_whitespace: false
+gitsync_normalize_line_endings: true
+
